@@ -2,12 +2,23 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <pthread.h>
 #include <sys/un.h>
+#include <signal.h>
+#include <errno.h>
 
+#include "queue.h"
 #include "protocol.h"
 #include "io.h"
 
 #define SOCKET_PATH "/tmp/otp_server.sock"
+
+volatile sig_atomic_t stop_server = 0;
+
+void handle_sigint(int signal) {
+    (void)signal;
+    stop_server = 1;
+}
 
 struct response process_request(struct request req){
     struct response resp = {0};
@@ -32,7 +43,61 @@ struct response process_request(struct request req){
     return resp;
 }
 
+void *worker_thread(void *arg) {
+
+    struct priority_queue *queue = arg;
+
+    while (1) {
+        struct queue_item item;
+
+        // Получаем запрос из очереди
+        int status = queue_pop(queue, &item);
+
+        if (status == QUEUE_STOPPED) {
+            printf("[WORKER] Получен сигнал остановки\n");
+            break;
+        }
+
+        if (status != QUEUE_OK) {
+            fprintf(stderr, "[WORKER] Ошибка извлечения: %d\n", status);
+            return NULL;
+        }
+
+        printf("[WORKER] Получен запрос с приоритетом: %d\n",
+               item.req.priority);
+
+        // Обрабатываем запрос
+        struct response resp = process_request(item.req);
+
+        // Отправляем ответ клиенту
+        ssize_t bytes = write_full(item.client_fd, &resp, sizeof(resp));
+
+        if (bytes != sizeof(resp)) {
+            fprintf(stderr, "[WORKER] Ошибка отправки ответа\n");
+        } else {
+            printf("[WORKER] Ответ отправлен. Результат: %d\n",
+                   resp.result);
+        }
+
+        // Закрываем соединение
+        close(item.client_fd);
+    }
+
+    return NULL;
+}
+
+
 int main(){
+    struct sigaction sa = {0};
+
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    if (sigaction(SIGINT, &sa, NULL) == -1) {
+        perror("sigaction");
+        return EXIT_FAILURE;
+    }
     // создаем серверный сокет:
     int server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 
@@ -64,16 +129,39 @@ int main(){
         return EXIT_FAILURE;
     }
 
-    printf("[SERVER] Ожидание клиента...\n");
+    // Инициализируем приоритетную очередь
+    struct priority_queue request_queue;
+
+    if (queue_init(&request_queue) != 0) {
+        fprintf(stderr, "Ошибка инициализации очереди\n");
+        close(server_fd);
+        unlink(SOCKET_PATH);
+        return EXIT_FAILURE;
+    }
+
+    // Создаём рабочий поток
+    pthread_t worker;
+
+    if (pthread_create(&worker, NULL, worker_thread, &request_queue) != 0) {
+        fprintf(stderr, "Ошибка создания рабочего потока\n");
+        queue_destroy(&request_queue);
+        close(server_fd);
+        unlink(SOCKET_PATH);
+        return EXIT_FAILURE;
+    }
 
     // Принимаем подключение
-    while(1){
-        int client_fd = accept(server_fd, NULL, NULL);
+    while (!stop_server) {
+    int client_fd = accept(server_fd, NULL, NULL);
 
-        if(client_fd == -1){
-            perror("accept");
+    if (client_fd == -1) {
+        if (errno == EINTR && stop_server) {
             break;
         }
+
+        perror("accept");
+        break;
+    }
 
         printf("[SERVER] Клиент подключился\n");
 
@@ -95,27 +183,37 @@ int main(){
         printf("Команда: %d\n", req.command);
         printf("Значение: %d\n", req.value);
 
-        // Обрабатываем запрос
-        struct response resp = process_request(req);
+        // Создаём элемент очереди
+        struct queue_item item = {
+            .req = req,
+            .client_fd = client_fd
+        };
 
-        // Отправляем ответ
-        ssize_t bytes_written = write_full(client_fd, &resp, sizeof(resp));
-
-        if(bytes_written == -1){
-            perror("write");
-        }else if(bytes_written != sizeof(resp)){
-            fprintf(stderr, "Ответ отправлен не полностью\n");
-        }else{
-            printf("[SERVER] Ответ отправлен:\n");
-            printf("Статус: %d\n", resp.status);
-            printf("Результат: %d\n", resp.result);
+        // Добавляем запрос в очередь
+        if (queue_push(&request_queue, item) != 0) {
+            fprintf(stderr, "Ошибка добавления запроса в очередь\n");
+            close(client_fd);
+            continue;
         }
 
-        // закрываем клиента
-        close(client_fd);
+        printf("[SERVER] Запрос добавлен в очередь\n"); 
     }
-    // Освободаем ресурсы сервера
+    printf("\n[SERVER] Начинаем завершение...\n");
+
+    // Останавливаем очередь
+    queue_shutdown(&request_queue);
+
+    // Ждём завершения рабочего потока
+    pthread_join(worker, NULL);
+
+    // Уничтожаем очередь
+    queue_destroy(&request_queue);
+
+    // Закрываем серверный сокет
     close(server_fd);
     unlink(SOCKET_PATH);
+
+    printf("[SERVER] Сервер остановлен\n");
+
     return EXIT_SUCCESS;
 }
