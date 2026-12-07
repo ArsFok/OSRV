@@ -14,6 +14,7 @@
 struct queue_item {
     struct request req;
     int client_fd;
+    int event_fd;
 };
 
 struct priority_queue {

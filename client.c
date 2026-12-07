@@ -1,105 +1,172 @@
+#define _GNU_SOURCE
 
+#include <errno.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include "protocol.h"
 #include "io.h"
 
 #define SOCKET_PATH "/tmp/otp_server.sock"
 
-int main(void) {
-    int client_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+static int send_eventfd(int sock, int event_fd) {
+    char byte = 'E';
+    struct iovec iov = {.iov_base = &byte, .iov_len = sizeof(byte)};
+    union {
+        struct cmsghdr align;
+        char buffer[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    struct msghdr msg = {0};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.buffer;
+    msg.msg_controllen = sizeof(control);
 
-    if(client_fd == -1){
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &event_fd, sizeof(event_fd));
+
+    ssize_t sent;
+    do {
+        sent = sendmsg(sock, &msg, 0);
+    } while (sent < 0 && errno == EINTR);
+
+    return sent == 1 ? 0 : -1;
+}
+
+static int connect_server(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_un address = {0};
+        address.sun_family = AF_UNIX;
+        snprintf(address.sun_path, sizeof(address.sun_path), "%s", SOCKET_PATH);
+
+        if (connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+            perror("connect");
+            close(fd);
+            fd = -1;
+        }
+    } else {
         perror("socket");
-        return EXIT_FAILURE;
     }
+    return fd;
+}
 
-    struct sockaddr_un address = {0};
-
-    address.sun_family = AF_UNIX;
-
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", SOCKET_PATH);
-
-
-    if(connect(client_fd, (struct sockaddr *)&address, sizeof(address)) == -1){
-        perror("connect");
-        close(client_fd);
-        return EXIT_FAILURE;
+static int read_integer(const char *prompt, int *value) {
+    int result = 0;
+    printf("%s", prompt);
+    fflush(stdout);
+    if (scanf("%d", value) != 1) {
+        fprintf(stderr, "[CLIENT] Некорректное число\n");
+        result = -1;
     }
-  
-    // Создаём запрос
+    return result;
+}
+
+static int read_request(struct request *req) {
+    int result = read_integer("Введите приоритет (0-10): ", &req->priority);
+    if (result == 0 && (req->priority < 0 || req->priority > 10)) {
+        fprintf(stderr, "[CLIENT] Некорректный приоритет\n");
+        result = -1;
+    }
+    if (result == 0) {
+        result = read_integer("Введите команду (1 - ENCRYPT, 2 - TIMER, 3 - STATUS): ",
+                              &req->command);
+    }
+    if (result == 0) {
+        result = read_integer("Введите значение: ", &req->value);
+    }
+    return result;
+}
+
+static int exchange_request(int sock) {
+    int result = -1;
     struct request req = {0};
-
-    printf("Введите приоритет (0-10): ");
-    if(scanf("%d", &req.priority) != 1){
-         fprintf(stderr, "Некорректный приоритет\n");
-        close(client_fd);
-        return EXIT_FAILURE;
-    }
-
-    printf("Введите команду (1 - ENCRYPT, 2 - TIMER, 3 - STATUS): ");
-    if (scanf("%d", &req.command) != 1) {
-        fprintf(stderr, "Некорректная команда\n");
-        close(client_fd);
-        return EXIT_FAILURE;
-    }
-
-    printf("Введите значение: ");
-    if (scanf("%d", &req.value) != 1) {
-        fprintf(stderr, "Некорректное значение\n");
-        close(client_fd);
-        return EXIT_FAILURE;
-    }
-
-    if (req.priority < 0 || req.priority > 10) {
-        fprintf(stderr, "Приоритет должен быть от 0 до 10\n");
-        close(client_fd);
-        return EXIT_FAILURE;
-    }
-
-    // Отправляем запрос серверу
-    ssize_t bytes = write_full(client_fd, &req, sizeof(req));
-
-    if(bytes == -1){
-        perror("write");
-        close(client_fd);
-        return EXIT_FAILURE;
-    }
-
-    if (bytes != sizeof(req)) {
-        fprintf(stderr, "Запрос отправлен не полностью\n");
-        close(client_fd);
-        return EXIT_FAILURE;
-    }
-
-    // Создаём структуру для получения ответа
     struct response resp = {0};
-
-    // Читаем ответ сервера
-    ssize_t bytes_read = read_full(client_fd, &resp, sizeof(resp));
-
-    if(bytes_read == -1){
-        perror("read");
-        close(client_fd);
-        return EXIT_FAILURE;
+    if (read_request(&req) == 0) {
+        if (write_full(sock, &req, sizeof(req)) != sizeof(req)) {
+            fprintf(stderr, "[CLIENT] Не удалось отправить запрос\n");
+        } else if (read_full(sock, &resp, sizeof(resp)) != sizeof(resp)) {
+            fprintf(stderr, "[CLIENT] Не удалось получить ответ\n");
+        } else {
+            printf("[CLIENT] Статус: %d\n[CLIENT] Результат: %d\n",
+                   resp.status, resp.result);
+            result = 0;
+        }
     }
+    return result;
+}
 
-    if(bytes_read != sizeof(resp)){
-        fprintf(stderr, "Ответ получен не полностью\n");
-        close(client_fd);
-        return EXIT_FAILURE;
+static int poll_eventfd(int event_fd) {
+    struct pollfd pfd = {.fd = event_fd, .events = POLLIN};
+    int result;
+    do {
+        result = poll(&pfd, 1, 5000);
+    } while (result < 0 && errno == EINTR);
+
+    if (result == 0) {
+        fprintf(stderr, "[CLIENT] Тайм-аут ожидания eventfd\n");
+        result = -1;
+    } else if (result < 0) {
+        perror("poll");
+    } else if (!(pfd.revents & POLLIN)) {
+        fprintf(stderr, "[CLIENT] eventfd не готов: revents=%d\n", pfd.revents);
+        result = -1;
+    } else {
+        result = 0;
     }
+    return result;
+}
 
-    // Выводим ответ
-    printf("[CLIENT] Статус: %d\n", resp.status);
-    printf("[CLIENT] Результат: %d\n", resp.result);
+static int wait_notification(int event_fd) {
+    int result = -1;
+    if (poll_eventfd(event_fd) == 0) {
+        uint64_t count = 0;
+        if (read(event_fd, &count, sizeof(count)) == sizeof(count)) {
+            printf("[CLIENT] Асинхронное уведомление получено, счётчик: %llu\n",
+                   (unsigned long long)count);
+            result = 0;
+        } else {
+            perror("read(eventfd)");
+        }
+    }
+    return result;
+}
 
-    // Закрываем соединение
-    close(client_fd);
+static int run_client(int client_fd, int event_fd) {
+    int result = EXIT_FAILURE;
+    if (send_eventfd(client_fd, event_fd) != 0) {
+        perror("sendmsg(SCM_RIGHTS)");
+    } else {
+        puts("[CLIENT] eventfd передан серверу");
+        if (exchange_request(client_fd) == 0 && wait_notification(event_fd) == 0) {
+            result = EXIT_SUCCESS;
+        }
+    }
+    return result;
+}
 
-    return EXIT_SUCCESS;
+int main(void) {
+    int result = EXIT_FAILURE;
+    int event_fd = eventfd(0, EFD_NONBLOCK);
+    if (event_fd < 0) {
+        perror("eventfd");
+    } else {
+        int client_fd = connect_server();
+        if (client_fd >= 0) {
+            result = run_client(client_fd, event_fd);
+            close(client_fd);
+        }
+        close(event_fd);
+    }
+    return result;
 }
