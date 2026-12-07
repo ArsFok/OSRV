@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -19,6 +20,8 @@
 
 #define SOCKET_PATH "/tmp/otp_server.sock"
 #define MAX_CLIENTS 128
+#define MAX_TIMERS 128
+#define MAX_TIMER_SECONDS 3600
 
 struct event_registry {
     int fds[MAX_CLIENTS];
@@ -26,9 +29,23 @@ struct event_registry {
     pthread_mutex_t mutex;
 };
 
+struct timer_item {
+    int event_fd;
+    struct timespec deadline;
+};
+
+struct timer_scheduler {
+    struct timer_item items[MAX_TIMERS];
+    size_t count;
+    int stopped;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+};
+
 struct server_context {
     struct priority_queue queue;
     struct event_registry events;
+    struct timer_scheduler timers;
 };
 
 static int create_signal_fd(void) {
@@ -77,17 +94,37 @@ static int create_server_socket(void) {
     return fd;
 }
 
+static int init_timer_scheduler(struct timer_scheduler *timers) {
+    int result = pthread_mutex_init(&timers->mutex, NULL);
+    if (result == 0) {
+        pthread_condattr_t attr;
+        result = pthread_condattr_init(&attr);
+        if (result == 0) {
+            result = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+            if (result == 0) {
+                result = pthread_cond_init(&timers->cond, &attr);
+            }
+            pthread_condattr_destroy(&attr);
+        }
+        if (result != 0) pthread_mutex_destroy(&timers->mutex);
+    }
+    if (result == 0) {
+        timers->count = 0;
+        timers->stopped = 0;
+    }
+    return result;
+}
+
 static int init_context(struct server_context *ctx) {
     int result = pthread_mutex_init(&ctx->events.mutex, NULL);
     if (result == 0) {
         ctx->events.count = 0;
-        if (queue_init(&ctx->queue) != QUEUE_OK) {
-            fprintf(stderr, "[SERVER] Ошибка инициализации очереди\n");
-            pthread_mutex_destroy(&ctx->events.mutex);
-            result = -1;
+        result = queue_init(&ctx->queue);
+        if (result == 0) {
+            result = init_timer_scheduler(&ctx->timers);
+            if (result != 0) queue_destroy(&ctx->queue);
         }
-    } else {
-        fprintf(stderr, "pthread_mutex_init: %s\n", strerror(result));
+        if (result != 0) pthread_mutex_destroy(&ctx->events.mutex);
     }
     return result;
 }
@@ -162,17 +199,100 @@ static void unregister_eventfd(struct event_registry *events, int fd) {
     pthread_mutex_unlock(&events->mutex);
 }
 
-static void notify_clients(struct event_registry *events) {
+static void notify_client(struct event_registry *events, int fd) {
     const uint64_t one = 1;
     pthread_mutex_lock(&events->mutex);
-    for (size_t i = 0; i < events->count; i++) {
+    size_t index = 0;
+    while (index < events->count && events->fds[index] != fd) {
+        index++;
+    }
+    if (index < events->count) {
         ssize_t written;
         do {
-            written = write(events->fds[i], &one, sizeof(one));
+            written = write(fd, &one, sizeof(one));
         } while (written < 0 && errno == EINTR);
-        if (written < 0 && errno != EAGAIN) perror("[EVENTFD] write");
+        if (written != sizeof(one)) perror("[EVENTFD] write");
     }
     pthread_mutex_unlock(&events->mutex);
+}
+
+static int add_timer(struct timer_scheduler *timers, int fd, int seconds) {
+    struct timespec now;
+    int result = -1;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        pthread_mutex_lock(&timers->mutex);
+        if (!timers->stopped && timers->count < MAX_TIMERS) {
+            struct timer_item item = {.event_fd = fd, .deadline = now};
+            item.deadline.tv_sec += seconds;
+            timers->items[timers->count] = item;
+            timers->count++;
+            pthread_cond_signal(&timers->cond);
+            result = 0;
+        }
+        pthread_mutex_unlock(&timers->mutex);
+    }
+    return result;
+}
+
+static size_t earliest_timer(const struct timer_scheduler *timers) {
+    size_t best = 0;
+    for (size_t i = 1; i < timers->count; i++) {
+        const struct timespec a = timers->items[i].deadline;
+        const struct timespec b = timers->items[best].deadline;
+        if (a.tv_sec < b.tv_sec ||
+            (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec)) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+static struct timer_item remove_timer(struct timer_scheduler *timers,
+                                      size_t index) {
+    struct timer_item item = timers->items[index];
+    timers->count--;
+    timers->items[index] = timers->items[timers->count];
+    return item;
+}
+
+static void *timer_thread(void *arg) {
+    struct server_context *ctx = arg;
+    struct timer_scheduler *timers = &ctx->timers;
+    int running = 1;
+    pthread_mutex_lock(&timers->mutex);
+    while (running) {
+        if (timers->stopped) {
+            running = 0;
+        } else if (timers->count == 0) {
+            pthread_cond_wait(&timers->cond, &timers->mutex);
+        } else {
+            size_t index = earliest_timer(timers);
+            struct timespec deadline = timers->items[index].deadline;
+            int status = pthread_cond_timedwait(&timers->cond,
+                                                 &timers->mutex, &deadline);
+            if (status == ETIMEDOUT && !timers->stopped) {
+                struct timer_item item = remove_timer(timers, index);
+                pthread_mutex_unlock(&timers->mutex);
+                notify_client(&ctx->events, item.event_fd);
+                unregister_eventfd(&ctx->events, item.event_fd);
+                printf("[TIMER] Уведомление отправлено\n");
+                pthread_mutex_lock(&timers->mutex);
+            } else if (status != 0 && status != ETIMEDOUT) {
+                fprintf(stderr, "[TIMER] pthread_cond_timedwait: %s\n",
+                        strerror(status));
+                timers->stopped = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&timers->mutex);
+    return NULL;
+}
+
+static void shutdown_timers(struct timer_scheduler *timers) {
+    pthread_mutex_lock(&timers->mutex);
+    timers->stopped = 1;
+    pthread_cond_broadcast(&timers->cond);
+    pthread_mutex_unlock(&timers->mutex);
 }
 
 static void close_eventfds(struct event_registry *events) {
@@ -205,14 +325,29 @@ static struct response process_request(struct request req) {
 static void process_queue_item(struct server_context *ctx,
                                struct queue_item item) {
     struct response resp = process_request(item.req);
+    int is_timer = item.req.command == CMD_TIMER;
+    int scheduled = 0;
+
+    if (is_timer) {
+        if (item.req.value >= 0 && item.req.value <= MAX_TIMER_SECONDS &&
+            add_timer(&ctx->timers, item.event_fd, item.req.value) == 0) {
+            resp.status = 0;
+            resp.result = item.req.value;
+            scheduled = 1;
+            printf("[TIMER] Таймер запланирован на %d сек.\n", item.req.value);
+        } else {
+            fprintf(stderr, "[TIMER] Неверное время или таймеров слишком много\n");
+        }
+    }
+
     if (write_full(item.client_fd, &resp, sizeof(resp)) != sizeof(resp)) {
         fprintf(stderr, "[WORKER] Ошибка отправки ответа\n");
     } else {
         printf("[WORKER] Ответ отправлен: %d\n", resp.result);
     }
     close(item.client_fd);
-    notify_clients(&ctx->events);
-    unregister_eventfd(&ctx->events, item.event_fd);
+    if (!is_timer) notify_client(&ctx->events, item.event_fd);
+    if (!scheduled) unregister_eventfd(&ctx->events, item.event_fd);
 }
 
 static void *worker_thread(void *arg) {
@@ -332,27 +467,44 @@ static void accept_clients(int server_fd, int signal_fd,
 
 static void destroy_context(struct server_context *ctx) {
     close_eventfds(&ctx->events);
+    pthread_cond_destroy(&ctx->timers.cond);
+    pthread_mutex_destroy(&ctx->timers.mutex);
     queue_destroy(&ctx->queue);
     pthread_mutex_destroy(&ctx->events.mutex);
+}
+
+static int run_workers(int server_fd, int signal_fd,
+                       struct server_context *ctx) {
+    int result = EXIT_FAILURE;
+    pthread_t timer_worker;
+    int error = pthread_create(&timer_worker, NULL, timer_thread, ctx);
+    if (error == 0) {
+        pthread_t request_worker;
+        error = pthread_create(&request_worker, NULL, worker_thread, ctx);
+        if (error == 0) {
+            accept_clients(server_fd, signal_fd, ctx);
+            puts("[SERVER] Завершение...");
+            queue_shutdown(&ctx->queue);
+            pthread_join(request_worker, NULL);
+            result = EXIT_SUCCESS;
+        } else {
+            fprintf(stderr, "pthread_create(worker): %s\n", strerror(error));
+        }
+        shutdown_timers(&ctx->timers);
+        pthread_join(timer_worker, NULL);
+    } else {
+        fprintf(stderr, "pthread_create(timer): %s\n", strerror(error));
+    }
+    return result;
 }
 
 static int run_server(int server_fd, int signal_fd) {
     int result = EXIT_FAILURE;
     struct server_context ctx;
     if (init_context(&ctx) == 0) {
-        pthread_t worker;
-        int error = pthread_create(&worker, NULL, worker_thread, &ctx);
-        if (error == 0) {
-            accept_clients(server_fd, signal_fd, &ctx);
-            puts("[SERVER] Завершение...");
-            queue_shutdown(&ctx.queue);
-            pthread_join(worker, NULL);
-            puts("[SERVER] Остановлен");
-            result = EXIT_SUCCESS;
-        } else {
-            fprintf(stderr, "pthread_create: %s\n", strerror(error));
-        }
+        result = run_workers(server_fd, signal_fd, &ctx);
         destroy_context(&ctx);
+        puts("[SERVER] Остановлен");
     }
     return result;
 }

@@ -15,6 +15,7 @@
 #include "io.h"
 
 #define SOCKET_PATH "/tmp/otp_server.sock"
+#define MAX_TIMER_SECONDS 3600
 
 static int send_eventfd(int sock, int event_fd) {
     char byte = 'E';
@@ -85,10 +86,15 @@ static int read_request(struct request *req) {
     if (result == 0) {
         result = read_integer("Введите значение: ", &req->value);
     }
+    if (result == 0 && req->command == CMD_TIMER &&
+        (req->value < 0 || req->value > MAX_TIMER_SECONDS)) {
+        fprintf(stderr, "[CLIENT] Для таймера нужно от 0 до 3600 секунд\n");
+        result = -1;
+    }
     return result;
 }
 
-static int exchange_request(int sock) {
+static int exchange_request(int sock, int *timeout_ms) {
     int result = -1;
     struct request req = {0};
     struct response resp = {0};
@@ -100,17 +106,23 @@ static int exchange_request(int sock) {
         } else {
             printf("[CLIENT] Статус: %d\n[CLIENT] Результат: %d\n",
                    resp.status, resp.result);
-            result = 0;
+            if (resp.status == 0) {
+                *timeout_ms = req.command == CMD_TIMER ?
+                              req.value * 1000 + 5000 : 5000;
+                result = 0;
+            } else {
+                fprintf(stderr, "[CLIENT] Сервер отклонил запрос\n");
+            }
         }
     }
     return result;
 }
 
-static int poll_eventfd(int event_fd) {
+static int poll_eventfd(int event_fd, int timeout_ms) {
     struct pollfd pfd = {.fd = event_fd, .events = POLLIN};
     int result;
     do {
-        result = poll(&pfd, 1, 5000);
+        result = poll(&pfd, 1, timeout_ms);
     } while (result < 0 && errno == EINTR);
 
     if (result == 0) {
@@ -127,9 +139,9 @@ static int poll_eventfd(int event_fd) {
     return result;
 }
 
-static int wait_notification(int event_fd) {
+static int wait_notification(int event_fd, int timeout_ms) {
     int result = -1;
-    if (poll_eventfd(event_fd) == 0) {
+    if (poll_eventfd(event_fd, timeout_ms) == 0) {
         uint64_t count = 0;
         if (read(event_fd, &count, sizeof(count)) == sizeof(count)) {
             printf("[CLIENT] Асинхронное уведомление получено, счётчик: %llu\n",
@@ -144,11 +156,13 @@ static int wait_notification(int event_fd) {
 
 static int run_client(int client_fd, int event_fd) {
     int result = EXIT_FAILURE;
+    int timeout_ms = 5000;
     if (send_eventfd(client_fd, event_fd) != 0) {
         perror("sendmsg(SCM_RIGHTS)");
     } else {
         puts("[CLIENT] eventfd передан серверу");
-        if (exchange_request(client_fd) == 0 && wait_notification(event_fd) == 0) {
+        if (exchange_request(client_fd, &timeout_ms) == 0 &&
+            wait_notification(event_fd, timeout_ms) == 0) {
             result = EXIT_SUCCESS;
         }
     }
